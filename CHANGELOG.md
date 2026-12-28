@@ -4,6 +4,47 @@ Notable changes to this artifact are recorded in this file. The format follows K
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-28
+
+### Added
+
+- `question_undo_apply` tool — called on the turn after a send committed the stage, it returns the re-presentation instruction and the model re-runs the question exactly as it says. This makes the redo reachable on surfaces where commands cannot arrive, such as the 2.6.x GUI (the full flow was measured on the 2.6.7 Web UI). It is registered only where the version gate warns (a server newer than the verified set, unverified inside it, or unparseable); verified versions behave exactly as before
+- The stage-completion notice now describes the tool-based redo next to the commands, on environments where that tool is registered
+
+### Changed
+
+- The version shown in the re-presentation instruction is now `[q_undo v0.8.0]`
+
+## [0.7.4] - 2026-12-28
+
+### Changed
+
+- README — the contract requirement is relaxed to "do not include other tool calls in the step that calls the question tool" (body text in the same step is allowed; measured on 2.6.7, the body text of the same step is not lost at the default boundary and no other tools appear in the re-presentation step)
+- README — the per-path table and the boundary-fallback note are rewritten around the condition "when the boundary becomes a message containing the question" (the fallback mode puts the question step's body text into the revert range too)
+- The version shown in the re-presentation instruction is now `[q_undo v0.7.4]`
+
+## [0.7.3] - 2026-12-27
+
+### Added
+
+- The cancel command now detects the accident where a send already committed the stage and warns, naming the boundary and noting that `/undo-answer-apply` can still re-present the question
+- CLI `--send-probe` — measures whether a send commits the stage (`--disposable` required; the regression check of the three-surface re-verification ritual)
+
+### Changed
+
+- README — recorded the per-surface status for the OpenCode 2.6.x series (a send from the GUI composer commits the stage before commands run, whether body text or a slash command; clear and re-presentation must go through the TUI or the CLI; on Desktop slash commands never reach the server and do not appear in the command palette)
+- The stage-completion notice now states that reversibility does not survive a new send from any surface
+- The version shown in the re-presentation instruction is now `[q_undo v0.7.3]`
+
+## [0.7.2] - 2026-11-30
+
+### Changed
+
+- The re-presentation instruction now asks only that the step calling the question tool contain no other tool calls (the README's dedicated-step requirement was unchanged)
+- The re-presentation instruction no longer references operating rules specific to one runtime
+- The `--mode question` guidance now states that the message containing the question enters the revert range, so the body text of the question's own step is lost too
+- The version shown in the re-presentation instruction is now `[q_undo v0.7.2]`
+
 ## [0.7.1] - 2026-11-24
 
 ### Changed

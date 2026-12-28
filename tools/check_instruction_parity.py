@@ -39,6 +39,13 @@ Checks:
 14. The verified version set (v0.7.0): `VERIFIED_VERSIONS` agrees between the JS literal and the
     Python value, and `PINNED_VERSION` (server and CLI) equals the newest entry (raising the pin
     without adding to the set would make the warning name a different set than the gate accepts).
+15. The instruction version tag (v0.7.3): the leading `[q_undo vX.Y.Z]` tag of the frame is readable
+    on both the JS and the Python side and equals the `version` in `package.json`. The tool's own
+    version has been synced by hand across 5 code places + 2 document places (past releases relied
+    on reviewer eyeball checks), so it is automated with the same multi-place agreement idiom as
+    #7/#14. The two `package-lock.json` version places (root and `packages[""]`) must also match
+    the same version (this repository updates the lock by hand, so npm's automatic rewriting does
+    not cover it). The pinned OpenCode server version (#7) is a separate series — do not conflate.
 
 Usage:
     python tools/check_instruction_parity.py
@@ -66,6 +73,7 @@ SERVER_JS = ROOT / "src" / "undo-server.js"
 SMOKE_PY = ROOT / "tools" / "smoke.py"
 UNDO_CORE_PY = ROOT / "tools" / "undo_core.py"
 PKG_JSON = ROOT / "package.json"
+PKG_LOCK = ROOT / "package-lock.json"
 
 # Boundary rule-name vocabulary (JS side: kernel+server, Python side: undo_core+smoke).
 RULE_NAMES = ("raw-successor", "skip-idle-to-first-work", "no-work", "admin-only", "questionStep")
@@ -136,6 +144,46 @@ def pinned_versions():
         out["package.json"] = None
         out["package.json dependencies[@opencode/plugin]"] = None
     return out
+
+
+def package_version():
+    """The `version` in `package.json` (the tool's own version). None if unreadable.
+    The four pin places (#7) are a separate OpenCode-server series and must not be mixed in here."""
+    try:
+        pkg = json.loads(PKG_JSON.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(pkg, dict):
+        return None
+    value = pkg.get("version")
+    return value if isinstance(value, str) else None
+
+
+def lock_versions():
+    """The two version places in `package-lock.json` (root `version` and `packages[""].version`).
+    Unreadable places are None. This repository updates the lock by hand, so npm's automatic
+    rewriting does not cover it (the point of #15)."""
+    empty = {"package-lock.json": None, 'package-lock.json packages[""]': None}
+    try:
+        lock = json.loads(PKG_LOCK.read_text(encoding="utf-8"))
+    except (OSError, ValueError, AttributeError):
+        return empty
+    if not isinstance(lock, dict):
+        return empty
+    root_version = lock.get("version")
+    packages = lock.get("packages")
+    entry = packages.get("") if isinstance(packages, dict) else None
+    return {
+        "package-lock.json": root_version if isinstance(root_version, str) else None,
+        'package-lock.json packages[""]': (entry.get("version") if isinstance(entry, dict)
+                                           and isinstance(entry.get("version"), str) else None),
+    }
+
+
+def frame_tag_version(line):
+    """Read the version from the `[q_undo vX.Y.Z]` tag on the instruction frame's first line. None if unreadable."""
+    m = re.search(r"\[q_undo v([0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9})\]", line or "")
+    return m.group(1) if m else None
 
 
 def js_admin_types(text):
@@ -438,6 +486,36 @@ def main() -> int:
             if pins.get(label) is not None and pins[label] != newest:
                 findings.append(f"PINNED_VERSION is not the newest verified version: {label}={pins[label]} / newest {newest}")
 
+    # 15. Instruction version tag (v0.7.3): the frame's leading `[q_undo vX.Y.Z]` must agree on
+    #     both the JS and the Python side and with the package.json version. This automates the
+    #     hand-sync accidents across the release-version places (same multi-place idiom as #7/#14).
+    pkg_version = package_version()
+    if pkg_version is None:
+        findings.append("package.json version is unreadable")
+    tags = {
+        "src/undo-kernel.js": frame_tag_version(js[0] if js else None),
+        "tools/undo_core.py": frame_tag_version(INSTRUCTION_FRAME[0] if INSTRUCTION_FRAME else None),
+    }
+    for label, value in tags.items():
+        if value is None:
+            findings.append(f"instruction version tag unreadable: {label}")
+    if pkg_version is not None:
+        for label, value in tags.items():
+            if value is not None and value != pkg_version:
+                findings.append(
+                    f"instruction version tag does not match package.json: {label}={value} / package.json={pkg_version}"
+                )
+    # The lock is updated by hand, so npm's automatic rewriting does not cover it; the two places
+    # of the same version series are bound by the same gate.
+    locks = lock_versions()
+    for label, value in locks.items():
+        if value is None:
+            findings.append(f"package-lock.json version is unreadable: {label}")
+        elif pkg_version is not None and value != pkg_version:
+            findings.append(
+                f"package-lock.json version does not match package.json: {label}={value} / package.json={pkg_version}"
+            )
+
     if findings:
         for f in findings:
             print(f"parity: {f}", file=sys.stderr)
@@ -449,7 +527,8 @@ def main() -> int:
         f"{len(CAP_NAMES)} caps, ZWSP match, {len(STRUCT_STRINGS)} structural strings, version pin {pins.get('tools/smoke.py')} (plain x.y.z), "
         f"verified set {len(verified['tools/undo_core.py'])} versions match, "
         f"{len(undo_core.ADMIN_TYPES)} ADMIN_TYPES words, {len(RULE_NAMES)} rule names, SID_RE match, "
-        f"VERSION_RE match, {len(VERDICT_NAMES)} verdict tokens, files marker match, false default, stage files vocabulary)"
+        f"VERSION_RE match, {len(VERDICT_NAMES)} verdict tokens, files marker match, false default, stage files vocabulary, "
+        f"version tag {pkg_version} match)"
     )
     return 0
 

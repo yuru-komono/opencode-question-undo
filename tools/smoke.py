@@ -33,6 +33,10 @@ Measurement with changes (disposable sessions only):
   --session <sid> --mode work --measure-boundary --disposable
                              stage -> observe revert state and list diff -> auto clear
                              (no commit)
+  --session <sid> --send-probe --disposable
+                             measure whether a send commits the staged revert (upstream
+                             regression check; stage -> send marker -> verdict; isolated
+                             environments only)
 
 Usage:
   python tools/smoke.py --list
@@ -230,6 +234,66 @@ def measure_boundary(sid, boundary, files=False):
     return 2 if failed else 0
 
 
+def send_probe(sid, boundary, files=False):
+    """Measure whether a send commits the staged revert (regression form; disposable sessions only).
+
+    Steps: stage verification -> send a fixed marker prompt -> decide from the presence of the
+    revert and whether the boundary message remains in history (send-commits / send-not-commit /
+    send-clears). This headless measurement auto-detects the 2.6.x GUI corruption mechanism (the
+    send path commits the stage before commands run) for the three-surface re-verification ritual.
+    Never run it on the main instance (follow the port discipline of an isolated environment).
+    A run stuck after commit (upstream #63282 class) surfaces as data in the clear attempt's
+    response (no retry).
+    """
+    staged = (api("GET", f"/api/session/{sid}") or {}).get("revert") or {}
+    if staged.get("messageID"):
+        print(f"[probe aborted] a revert is staged at another boundary: {staged.get('messageID')}. Run --clear first.", file=sys.stderr)
+        return 2
+    try:
+        api("POST", f"/api/session/{sid}/revert/stage", {"messageID": boundary, "files": files})
+    except ApiError as e:
+        print(f"[probe aborted] stage failed: {e}", file=sys.stderr)
+        return 2
+    staged = (api("GET", f"/api/session/{sid}") or {}).get("revert") or {}
+    if staged.get("messageID") != boundary:
+        print(f"[probe failed] cannot confirm the stage (revert={staged})", file=sys.stderr)
+        return 2
+    print(f"[probe] stage confirmed (boundary {boundary}). Sending the fixed marker.")
+    try:
+        api("POST", f"/api/session/{sid}/prompt", {"text": "send-probe: marker for measuring stage-commit behavior (no answer needed)"})
+    except ApiError as e:
+        # Send failed after the stage landed (409 class). Do not leave the stage in place (same
+        # posture as the --apply path).
+        print(f"[probe aborted] send failed: {e}. The stage is in place. Clear it with --clear first.", file=sys.stderr)
+        return 2
+    # The commit lands asynchronously, so re-read briefly until the revert disappears (the API
+    # call latencies themselves provide the interval).
+    revert = (api("GET", f"/api/session/{sid}") or {}).get("revert") or {}
+    for _ in range(10):
+        if not revert.get("messageID"):
+            break
+        revert = (api("GET", f"/api/session/{sid}") or {}).get("revert") or {}
+    fresh = fetch_messages(sid) or []
+    boundary_still = any(m and str(m.get("id")) == boundary for m in fresh)
+    if not revert.get("messageID") and boundary_still:
+        # Boundary removal can become visible a moment after the revert disappears; re-read once
+        # to avoid a false send-clears verdict.
+        boundary_still = any(m and str(m.get("id")) == boundary for m in (fetch_messages(sid) or []))
+    if revert.get("messageID"):
+        verdict = "send-not-commit (still staged after the send)"
+    elif not boundary_still:
+        verdict = "send-commits (the send committed the stage; from the boundary on, history is gone)"
+    else:
+        verdict = "send-clears (the send cleared the stage; the boundary message remains)"
+    print(f"[probe] verdict: {verdict}")
+    try:
+        api("DELETE", f"/api/session/{sid}/revert")
+        print("[probe] cleanup: revert clear responded (no 409 stuck run)")
+    except ApiError as e:
+        print(f"[probe] cleanup: revert clear failed (candidate stuck run after commit; not retrying): {e}", file=sys.stderr)
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser(description="redo only the answered question (staging is the default)")
     ap.add_argument("--session", help="target session ID (required; list with --list)")
@@ -238,13 +302,15 @@ def main():
     ap.add_argument("--apply", action="store_true",
                     help="in work mode: verify the stage and send the instruction (CLI version of /undo-answer-apply; sending commits the stage)")
     ap.add_argument("--mode", choices=("question", "work"), default="work",
-                    help="work=only the later work is reverted, the v0.2.0 boundary (default) / question=v0.1.0 boundary (re-send the previous user message; for ground-truth comparison)")
+                    help="work=only the later work is reverted, the v0.2.0 boundary (default) / question=v0.1.0 boundary (re-send the previous user message; for ground-truth comparison. The message containing the question enters the range, so the body text of the question's own step is lost too)")
     ap.add_argument("--inspect", action="store_true", help="read-only: print the layout and computed boundary (no changes)")
     ap.add_argument("--print-prompt", action="store_true", help="read-only: print the re-send body per --mode to stdout (work=instruction / question=previous user message; no staging)")
     ap.add_argument("--measure-boundary", action="store_true",
                     help="measure the work-mode boundary reversibly (stage -> observe -> auto clear; no commit)")
+    ap.add_argument("--send-probe", action="store_true",
+                    help="measure whether a send commits the stage (stage -> send marker -> verdict; --disposable required, isolated environments only)")
     ap.add_argument("--disposable", action="store_true",
-                    help="declare the session as disposable (required with --measure-boundary)")
+                    help="declare the session as disposable (required with --measure-boundary / --send-probe)")
     ap.add_argument("--commit", action="store_true", help="delete from the boundary on (irreversible; --reprompt required)")
     ap.add_argument("--reprompt", action="store_true", help="after commit, re-send the instruction (work mode) or the previous user message (question mode)")
     ap.add_argument("--allow-version-drift", action="store_true",
@@ -255,21 +321,21 @@ def main():
 
     # Combining read-only flags with mutating flags is refused so a "read" never mutates by accident.
     readonly = args.list or args.inspect or args.print_prompt
-    if readonly and (args.clear or args.apply or args.commit or args.measure_boundary):
-        raise SystemExit("--list / --inspect / --print-prompt are read-only and cannot be combined with --clear / --apply / --commit / --measure-boundary.")
-    if args.clear and (args.apply or args.commit or args.measure_boundary):
-        raise SystemExit("--clear only clears; it cannot be combined with --apply / --commit / --measure-boundary.")
-    if args.apply and (args.commit or args.measure_boundary):
-        raise SystemExit("--apply only sends; it cannot be combined with --commit / --measure-boundary.")
+    if readonly and (args.clear or args.apply or args.commit or args.measure_boundary or args.send_probe):
+        raise SystemExit("--list / --inspect / --print-prompt are read-only and cannot be combined with --clear / --apply / --commit / --measure-boundary / --send-probe.")
+    if args.clear and (args.apply or args.commit or args.measure_boundary or args.send_probe):
+        raise SystemExit("--clear only clears; it cannot be combined with --apply / --commit / --measure-boundary / --send-probe.")
+    if args.apply and (args.commit or args.measure_boundary or args.send_probe):
+        raise SystemExit("--apply only sends; it cannot be combined with --commit / --measure-boundary / --send-probe.")
     if args.apply and args.mode != "work":
         raise SystemExit("--apply must be combined with --mode work (the boundary that uses the instruction).")
-    if args.disposable and not args.measure_boundary:
-        raise SystemExit("--disposable must be combined with --measure-boundary.")
+    if args.disposable and not (args.measure_boundary or args.send_probe):
+        raise SystemExit("--disposable must be combined with --measure-boundary or --send-probe.")
 
     files = resolve_files_mode(args.files, (Path.cwd() / FILES_MARKER).exists(), FILES_MODE)
     # The #15391 warning is printed only on the paths that actually stage (default stage / commit /
-    # measure-boundary). --clear and --apply do not stage, so files is not passed to version_gate
-    # there (on the surfaces side only undoAnswer enables files).
+    # measure-boundary / send-probe). --clear and --apply do not stage, so files is not passed to
+    # version_gate there (on the surfaces side only undoAnswer enables files).
     version_gate(args.allow_version_drift, readonly, files and not args.clear and not args.apply)
 
     if args.list:
@@ -382,6 +448,15 @@ def main():
             print("--measure-boundary measures the --mode work boundary.", file=sys.stderr)
             return 2
         return measure_boundary(sid, boundary, files)
+
+    if args.send_probe:
+        if not args.disposable:
+            print("--send-probe must be combined with --disposable (mutating experiments on real sessions are forbidden).", file=sys.stderr)
+            return 2
+        if args.mode != "work":
+            print("--send-probe measures the work-mode boundary.", file=sys.stderr)
+            return 2
+        return send_probe(sid, boundary, files)
 
     try:
         instruction = build_instruction(extract_payload(found["parts"])) if args.mode == "work" else ""

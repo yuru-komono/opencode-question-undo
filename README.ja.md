@@ -24,31 +24,33 @@ OpenCode v2.4.1（2026-11-23 リリース）にも、question 回答用の undo 
 | 要求 | 内容 | 満たさないときの挙動 |
 |---|---|---|
 | OpenCode の版 | 検証済みは 2.3.2 / 2.4.0 / 2.4.1 です。検証済みの版は無言で実行、**検証済みの最新より新しい版・検証済みと同じ範囲にいる未検証の版・解析不能な版（接尾辞・dev ビルドなど）は警告して実行**、**検証済みの最小より古い版は拒否** | 三面は拒否文を出します。CLI は読み取り専用モードなら警告して実行し、`--allow-version-drift` で実行できます。警告はサーバーログにのみ出て、三面には出ません |
-| ハーネスの規則 | `question` ツールを専用 step で呼ぶこと（規則と経路別の表はこの節の下に置いてあります） | 既定境界は安全です。他の経路は質問 step をもろとも失います |
+| ハーネスの規則 | `question` ツールを呼ぶ step に他のツール呼び出しを含めないこと（規則と経路別の表はこの節の下に置いてあります） | 既定境界は安全です。境界が question を含む message になる経路では、その step が本文・ツール結果までもろとも失われます |
 | Git（ファイル巻き戻しを有効化するときだけ） | ① 対象セッションのプロジェクトが Git リポジトリである ② サーバープロセスが `git` CLI を解決できる ③ 設定でスナップショットが無効化されていない | stage 後に「復元できるものがない」ことを案内し、解除時にも stage 中に加えたファイル変更は戻らないことを伝えます |
 | `opencode` CLI | サーバープロセスが `opencode` を解決できること。解決できない場合は環境変数 `QUESTION_UNDO_CLI` に実行ファイルのパスを設定します | stage・apply・cancel が実行できません |
 | Node.js と Python | plugin の導入に Node.js、`tools/smoke.py` に Python 3 が必要です | インストールと CLI 実行ができません |
 
 `package.json` の `engines: 2.4.1` は検証済み集合の最新（最後に実測した版）を記録したもので、受理範囲ではありません。OpenCode を更新した後は再検証し、実測できた版を検証済み集合へ加えてください。
 
-### 規則: `question` は専用 step で呼ぶこと
+### 規則: `question` を呼ぶ step に他のツール呼び出しを含めないこと
 
 **このツールは、あなたのハーネス（システムプロンプト等）がこの規則を徹底していることを前提にしています。徹底されていない場合、下の表の経路では質問 step が中身ごと破壊されます。**
 
-規則: assistant は `question` ツールを専用 step で呼びます。同一 step に本文テキストや他のツール呼び出しを含めません。質問の前に説明が必要なときは、その step を先に終え、次の step で `question` だけを呼びます。
+規則: assistant は `question` ツールを呼ぶ step に、他のツール呼び出しを含めません。質問の本文テキストは同じ step に置いて構いません。
 
-| 経路 | question が同一 message に混在した場合の結果 |
+隔離環境 2.6.7 での実測（回答は Web UI、stage・apply は CLI）では、回答済み question と同じ step に置いた**本文テキストは既定境界の巻き戻しで失われませんでした**（本文 30 字・32 字の混合 step で stage と apply の後も本文が残りました）。失われるのは、下の表のように**境界が question を含む message になるとき**で、そのときは本文も他のツール結果もまとめて消えます。
+
+| 経路 | 境界が question を含む message になるときの結果 |
 |---|---|
-| 既定境界（回答済み question の直後） | 質問 step は巻き込まれません（安全） |
+| 既定境界（回答済み question の直後） | 質問 step は境界に入りません（本文は残ります。2.6.7 で実測。他のツール結果の扱いは未実測） |
 | CLI `--mode question` / `questionStep` 退避モード | **step 全体（本文・ツール結果込み）が消えます** |
 | 質問 message を右クリックして「取り消す」 | メッセージ全体が消えます |
 | 上流 #8689 で予定されている revert/fork | message 粒度で同じ損失が起きます |
 
-専用 step が徹底されていれば、message 粒度は実質的に part 粒度と等価になり、「回答だけやり直し」はどの経路でも無損失になります。
+他のツール呼び出しまで禁じる理由は、境界が question を含む message になる経路（上の表）で同じ step のツール結果もまとめて失われるためです。question と同じ step に置いた**作業**の扱いまでは実測していません（2.6.7 の混合 step に現れたのは本文テキストのみです）。
 
 **ハーネスへ貼り付けられる規則文:**
 
-> The assistant must call the `question` tool in a dedicated step: no body text and no other tool calls in the same step. If explanatory text is needed before a question, end that step first and call `question` in the next one. OpenCode's revert is message-granular, so a question sharing a message with other content drags that content into any redo of the question.
+> The assistant must not include other tool calls in the step that calls the `question` tool. Body text for the question may stay in the same step. Rationale: OpenCode's revert is message-granular, so when the boundary becomes a message containing the question, the whole step's output is lost.
 
 ## Install
 
@@ -56,7 +58,7 @@ OpenCode v2.4.1（2026-11-23 リリース）にも、question 回答用の undo 
 2. グローバル設定 `~/.config/opencode/opencode.json(c)` の `plugins` へこのフォルダを追加します（`config/plugin-snippet.md` を参照）
 3. `config/plugin-snippet.md` の手順どおりに反映と確認を行います（サーバー再起動または設定ファイルの保存で反映し、`opencode api get /api/command` に 3 コマンドが並ぶことを確認します）
 
-`/undo-answer` は三面（Desktop の窓・ブラウザ面の Web UI・TUI）すべてで補完候補に出ます。
+`/undo-answer` は三面（Desktop の窓・ブラウザ面の Web UI・TUI）すべてで補完候補に出ます。版本門が警告する版（検証済みより新しい・集合内の未検証・解析不能。README 末尾の版本門参照）の実環境では、model 用の `question_undo_apply` ツールも自動登録されます（コマンド一覧には並びません。2.6.x 系列の GUI での再提示経路です）。
 
 ## 使い方（二段階フロー）
 
@@ -68,6 +70,7 @@ OpenCode v2.4.1（2026-11-23 リリース）にも、question 回答用の undo 
 2. タイムラインを目視して判断します。
    - **`/undo-answer-apply`** — サーバーが保存済みの指示文を送信します。送信をもって stage が確定し、同じ question が一字一句そのまま再提示されます。
    - **`/undo-answer-cancel`** — stage を解除して記録を消し、タイムラインを復元します（**新規送信の前**に行ってください）。
+   - OpenCode 2.6.x 系列の GUI では、送信が slash コマンドより先に stage を確定させるため、確定後のターンで `question_undo_apply` を呼ぶよう model に依頼します（ツールが指示文を返し、model が同じ question を再実行します。解除は TUI か CLI で行ってください）。
 3. 取り消し対象を確認だけしたいときは、読み取り専用の CLI（下記の `--inspect`）を使ってください。
 
 古い回答済みカードには触れないでください。タイムラインのメッセージを右クリックして「取り消す」のは**新たな revert（より早い境界）**を作る動作で、解除にはなりません。
@@ -90,6 +93,7 @@ python tools/smoke.py --session <sid> --files                      # stage with 
 - `--apply` は plugin の記録を読まないため、指示文を履歴から再計算します（`--print-prompt` と同じ再導出機構です）
 - `--files` はファイル巻き戻し（既定 OFF・オプトイン）を有効化する CLI フラグです。三面コマンドではセッションのプロジェクト直下の `undo-files.on` マーカーでも有効化でき、CLI は実行時のカレントディレクトリの `undo-files.on` を参照します。機構・前提・リスクは「安全」節に置いてあります
 - 可逆計測（使い捨てセッション限定・必須フラグ付き）: `python tools/smoke.py --session <sid> --mode work --measure-boundary --disposable`。stage→境界確認→自動解除までを行い、削除はしません
+- 送信挙動の計測（使い捨てセッション限定・隔離環境のみ）: `python tools/smoke.py --session <sid> --send-probe --disposable`。送信が staged を確定させるかどうかを測ります（版ごとの再検証儀式の回帰検査です）
 - 不可逆の削除を伴う全自動再実行は、`--commit --reprompt` を明示したときだけ行います（境界以降を削除し、指示文または直前メッセージを再送します）。通常は使わないでください
 - 三面コマンド側で既に stage しているセッションでは、CLI からの stage は拒否されます。CLI で stage した状態を三面で続けたい場合は `/undo-answer-apply` を使ってください（記録がなくても境界が一致すれば送信されます）
 
@@ -97,7 +101,7 @@ python tools/smoke.py --session <sid> --files                      # stage with 
 
 - **既定で巻き戻るのはセッションのタイムラインだけです。ファイル巻き戻し（`files:true`）はオプトインで、既定は OFF です。** 有効化すると、上流が Git ベースの影リポジトリ（`global.data/snapshot/…`。あなたの git 履歴は汚しません）へ保存している各 step の開始時ツリーを使い、`files:true` の stage では**境界後の作業 step が触ったパスだけ**を、そのパスに最初に触れた step の時点へ戻します（境界後に作成されたファイルは削除され、無関係なパスは無傷です）。有効化の方法は、三面コマンドではセッションのプロジェクト直下の `undo-files.on` マーカー（存在のみ判定し、内容は読みません）または `src/undo-server.js` の `FILES_MODE` 定数、CLI では `--files` です（CLI でも実行時のカレントディレクトリの `undo-files.on` を参照します）。優先度は CLI フラグ ＞ マーカー ＞ 定数です。前提は上記「前提と要求」の Git の行どおりです。除外されるのは `.gitignore` 配下のパスと 2 MB を超える未追跡ファイルです。既定を OFF とする理由は三つあります — ① question 後に加えた手編集や別セッションの変更まで**黙って上書きする**（上流 #54026）② 非 git では上流が success を返しつつ何も戻さない（#38672）③ revert.files の保存と復元の意味が将来変わりうる（#15391）。有効化していてもプロジェクトが Git でないかスナップショット取得に失敗した場合は、stage 後に「復元できるものがない」ことを案内し、解除時にも stage 中に加えたファイル変更は戻らないことを伝えます。オプトインを使わずにファイルごと巻き戻したい場合は、OpenCode 標準の `/undo`（Git が必要）を使ってください
 - 既定は **stage のみ（可逆）** です。履歴が削れる commit は CLI の明示フラグの裏側だけに置いてあります
-- **stage の可逆性は「次の送信まで」です。** staged のまま新規メッセージを送ると stage が確定（commit 相当）され、非表示になった末尾は復元できなくなります。解除は送信前に `/undo-answer-cancel`（または `--clear`）を行ってください
+- **stage の可逆性は「次の送信まで」です。** staged のまま新規メッセージを送ると stage が確定（commit 相当）され、非表示になった末尾は復元できなくなります。解除は送信前に `/undo-answer-cancel`（または `--clear`）を行ってください。OpenCode 2.6.x 系列の GUI（Desktop・Web UI）では、入力欄からの送信は本文でも slash コマンドでも**コマンド実行より先に stage を確定させます**（2.6.7 で実測）。この系列では解除を TUI か CLI（`--clear`）で行ってください。再提示は GUI でも `question_undo_apply` ツールで可能です（stage 確定後のターンで model が呼び、返った指示文どおり question を再実行します。2.6.7 で実測）
 - 境界は message 単位で、**境界 message 自身も含みます**。既定境界は回答済み question の直後の作業 message なので、質問を提示した step は巻き込まれません
 - 他の境界で staged の revert がある場合、および他の面が同時に stage した場合は、実行を拒否します。他人の stage を上書きも解除もしないためです（apply でも、記録の境界と実際の staged 境界が一致しない限り送信しません。2 回の読み取りによる狭めで、2.3.2 には compare-and-set がありません）
 - 再提示の記録は 7 日で期限切れになります（再利用された session id への再生射を防ぎます）。削除済みセッションの記録は、storage に列挙 API がないため回収できません（受容済みの限界です）
@@ -107,14 +111,15 @@ python tools/smoke.py --session <sid> --files                      # stage with 
 
 ## 限界と前提
 
-- **message 粒度**: 削除境界は assistant メッセージ単位で、境界以降の全 step が消えます。`question` ツールを本文なしの専用 step で呼ぶ運用にすると（上記「前提と要求」を参照）、message 粒度は実質的に part 粒度と等価になります
-- **再提示は model 依存です**: 指示文は question の文言・選択肢・multiple を一字一句運びますが、再実行するのは model 自身です。使い捨てセッションでの実測では、指示文送信後の再提示が payload の JSON と一致しました
+- **message 粒度**: 削除境界は assistant メッセージ単位で、境界以降の全 step が消えます。`question` を呼ぶ step に他のツール呼び出しを混ぜない運用にすると（上記「前提と要求」を参照）、境界が question を含む message になる経路での損失を防げます。同じ step に置いた本文テキストは既定境界では失われません（2.6.7 で実測）
+- **再提示は model 依存です**: 指示文は question の文言・選択肢・multiple を一字一句運びますが、再実行するのは model 自身です。使い捨てセッションでの実測では、指示文送信後の再提示が payload の JSON と一致しました。2.6.7 の tool 経路（`question_undo_apply` の出力から再実行）でも payload digest の一致を実測しています
 - **サーバー側 ctx の API 欠落**: 2.3.2/2.4.0/2.4.1 のサーバー plugin には `session.revert` と message 一覧の API がありません（2.4.1 では SDK の型定義で再確認済みです）。この 3 操作（一覧・stage・clear）だけが `opencode api` 経由のブリッジを通ります（`src/undo-server.js` の SWAP-POINT ブロック。上流が API を公開したら、そのブロックだけを差し替えるのが移行作業の全体です）
 - **版本門が実測されている範囲**: 検証済み集合は 2.3.2 / 2.4.0 / 2.4.1 です。三面フルフローの実測は 2.3.2 までで、2.4.0 と 2.4.1 は稼働サーバーの疎通・CLI の境界計算・コマンド登録のレベルまでの再検証です（集合の規則を設ける前の経過）。以後は三面フルフローを実測できた版だけを検証済みへ加えます。判定の形と三面・CLI の挙動は上記「前提と要求」に置いてあります。ファイル巻き戻しが有効で、サーバーが最後に実測した版（2.4.1）と違う場合は、検証済み集合の古いメンバーでも、revert.files の保存と復元の意味が将来変わりうることを警告します（上流 #15391）
 - **Windows のみ実測**: 三面フルフローは Windows 11 で OpenCode 2.3.2 の Desktop/Web/TUI 面を実測しました。2.4.0 と 2.4.1 の再検証は、稼働サーバー・CLI（一覧・inspect・境界計算）・コマンド登録までで、三面のリハーサルは行っていません。Linux・macOS は未検証です（CLI ブリッジは `shutil.which` で `opencode` を解決するため動く見込みですが、実測はありません）
 - **検索窓**: 一覧は 200 件まで広げていますが、それを超える古い question は見つかりません。窓を溢れる場合は question が見つからない旨で安全側に拒否します。fork・branch 由来のセッションは messageID の形が変わるため、時系列で特定します
 - **案内行は出しません**: stage 成功の案内は送りません（`session.synthetic` を `resume:false` で送ると、タイムラインにも `message.list` にも出ません。実測済み）。既定値で送ると model が案内行に反応して発話するためです。成否の判断材料は、staged の描画変化と拒否時のエラー文です
-- **境界の後退手段**: 上流の更新で「回答済み question の直後」境界が使えなくなったら、`src/undo-server.js` の `BOUNDARY_MODE` を `"questionStep"` へ 1 行変更するだけで v0.1.0 の動作に戻せます
+- **境界の後退手段**: 上流の更新で「回答済み question の直後」境界が使えなくなったら、`src/undo-server.js` の `BOUNDARY_MODE` を `"questionStep"` へ 1 行変更するだけで v0.1.0 の動作に戻せます。ただし questionStep は question を含む message を境界へ入れるため、その step の本文も範囲へ入ります（指示文フレームの 3 項は本文テキストを禁じていないので、退避ときは 3 項も厳しい形へ戻してください）
+- **2.6.x 系列の GUI 面**（2.6.7 で実測）: GUI の入力欄からの送信（本文・slash どちらでも）は、コマンドの到達より先に staged revert を確定させ、境界以降を削除します。Desktop では slash コマンドがサーバーへ届かず、コマンドパレットにも本ツールの 3 コマンドは並びません（Web UI のパレットでも同じです）。Esc は staged の解除になりません。この系列の GUI に安全な解除経路はなく、解除は TUI か CLI で行ってください（TUI の 3 コマンドと CLI は 2.6.7 で full flow が成立）。stage 確定後の再提示は GUI でも可能です: 確定後の次のターンで model が `question_undo_apply` を呼び、返った指示文どおり question を再実行します（2.6.7 の Web UI で full flow を実測）。確定済みの stage に対して cancel を実行すると、検知できた場合は確定済みの旨と `/undo-answer-apply` が依然使えることを示す警告文が出ます（検知は記録の境界と履歴に基づく推定で、出ない場合は単に「staged の revert はありません」と表示されます）
 
 ## トラブルシューティング
 
@@ -125,6 +130,7 @@ python tools/smoke.py --session <sid> --files                      # stage with 
 - 「staged 境界が 2 回の読み取りで変化しました」: 他の面が同時に stage しました。タイムラインを確認し、必要なら `/undo-answer-cancel` で解除してから再実行してください
 - 「回答済み question の後に作業 message が無い」: 後続の作業がまだ始まっていません。question そのものからやり直すなら CLI の `--mode question` を使ってください
 - 版本不一致の案内: 検証済みは 2.3.2 / 2.4.0 / 2.4.1 です。検証済みの最小より古いサーバーでは三面とも拒否文を出します（実行するには CLI の `--allow-version-drift`）。未検証の版（検証済みの最新より新しい版・検証済みと同じ範囲にいる未検証の版・解析不能な版）では警告だけ出して実行しますが、警告はサーバー／sidecar ログにのみ出て UI には出ません。更新後は `smoke.py --list` / `--inspect` で境界挙動を再確認してから再検証してください
+- stage した直後なのに「staged の revert はありません」が出る: 2.6.x 系列の GUI で、入力欄からの送信が stage を確定させた可能性が高いです。検知できれば警告文が境界と「apply は依然使える」旨を伝えます（検知は推定で、出ない場合もあります）。question の再提示は、三面コマンドなら `/undo-answer-apply`、2.6.x 系列の GUI では model に `question_undo_apply` を頼む（CLI なら `--apply`）ことでできますが、確定で消えた末尾は戻りません
 
 ## 上流 #8689 が実装されたときの削除
 

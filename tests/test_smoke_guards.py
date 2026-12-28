@@ -50,8 +50,21 @@ class TestFlagGuards(unittest.TestCase):
         self.assert_guard(e, "--apply must be combined with --mode work")
 
     def test_disposable_requires_measure(self):
+        # --disposable can only be combined with the measurement flags (--measure-boundary / --send-probe).
         e = self.run_cli("--session", "s1", "--disposable")
-        self.assert_guard(e, "--disposable must be combined with --measure-boundary")
+        self.assert_guard(e, "--disposable must be combined with --measure-boundary or --send-probe")
+
+    def test_readonly_with_send_probe(self):
+        e = self.run_cli("--session", "s1", "--inspect", "--send-probe")
+        self.assert_guard(e, "are read-only and cannot be combined")
+
+    def test_clear_with_send_probe(self):
+        e = self.run_cli("--session", "s1", "--clear", "--send-probe")
+        self.assert_guard(e, "--clear only clears")
+
+    def test_apply_with_send_probe(self):
+        e = self.run_cli("--session", "s1", "--mode", "work", "--apply", "--send-probe")
+        self.assert_guard(e, "--apply only sends")
 
 
 class TestDefaultMode(unittest.TestCase):

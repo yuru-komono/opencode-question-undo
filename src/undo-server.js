@@ -29,18 +29,27 @@ import { existsSync } from "node:fs";
 import { spawn } from "node:child_process";
 import path from "node:path";
 import {
-  MAX_INSTRUCTION_CHARS,
   PayloadTooLarge,
   VERIFIED_VERSIONS,
   buildInstruction,
-  compareMessages,
   compareVersions,
-  computeWorkBoundary,
   extractPayload,
   gateVerdict,
   resolveFilesMode,
   tailOutcome,
 } from "./undo-kernel.js";
+// The apply (re-prompt) decision matrix and SDK-free helpers moved to the pure module
+// src/apply-decision.js (v0.8.0): the tool path reaches the same decision without a human in the
+// loop, so the refusal matrix is now unit-testable.
+import {
+  KNOWN_BOUNDARY_MODES,
+  computeBoundary,
+  decideApply,
+  findLatestQuestion,
+  hasPendingQuestion,
+  lastUserTextBefore,
+  stageWasCommitted,
+} from "./apply-decision.js";
 
 // The verified version set lives in src/undo-kernel.js (VERIFIED_VERSIONS, v0.7.0 onward).
 // PINNED_VERSION is its newest entry: it names the measured version in warnings and in the
@@ -53,10 +62,18 @@ const PINNED_VERSION = "2.4.1";
 // Boundary mode. afterQuestionStep is measured on v2.3.2 and re-verified on v2.4.0 and v2.4.1 (v0.5.1, v0.5.3).
 // If an upstream update breaks the
 // after-boundary, flip this one line to questionStep (v0.1.0 behavior).
+// When falling back to questionStep, move instruction item 3 back to the strict form (a dedicated
+// step that also excludes body text): questionStep puts the message containing the answered
+// question inside the revert range, so if the frame kept allowing body text in that step, the step's
+// body text would be lost too. The README contract section dropped the ban on body text in v0.7.4
+// (body text in the same step survives afterQuestionStep; measured). The strict form is only needed
+// during this fallback, so the coupling is guarded by this comment (no gate is added; the rejection
+// reasons are kept from v0.7.2).
 const BOUNDARY_MODE = "afterQuestionStep";
 
-// Unknown values (typos) must not silently fall back to the v0.2.0 boundary, so only these two are allowed.
-const KNOWN_BOUNDARY_MODES = ["afterQuestionStep", "questionStep"];
+// The two known values allowed so typos do not silently fall back to the v0.2.0 boundary live in
+// KNOWN_BOUNDARY_MODES in src/apply-decision.js (used by both the registration warning and the
+// boundary computation; defined in exactly one place).
 
 // Effective mode for file rollback (files:true). Default false = files are not rolled back
 // (the safe default for all three surfaces: Desktop, Web UI, TUI). The effective value is
@@ -96,6 +113,8 @@ const CMD_META = /[()%!^&|<>]/;
 const TEXT = {
   description: "revert/stage from right after the latest answered question (history is not deleted)",
   applyDescription: "send the stored re-prompt instruction for the staged revert (sending commits the stage)",
+  toolApplyDescription:
+    "returns the question-redo re-prompt instruction. Call it on the turn after a send committed the /undo-answer stage, then re-run the question tool exactly as the returned instruction says (do this before other business; the record is dropped on the first return, but the same instruction can be re-obtained while the stage remains)",
   cancelDescription: "clear the staged revert and drop the record (only valid before a new send)",
   versionMismatch: (found) =>
     `The server version is ${found}, older than the oldest verified version (${VERIFIED_VERSIONS.join(" / ")}). Refusing to run. ` +
@@ -127,12 +146,21 @@ const TEXT = {
   cliPathUnsafe: "The resolved opencode CLI path contains shell metacharacters; refusing to run the bridge.",
   stageVerifyFailedCleared: "Could not confirm the stage. A clear was attempted. Check that the timeline was restored.",
   stageRace: "The staged boundary changed between two reads (another surface may have staged concurrently). Aborting without clearing someone else's stage. Check the timeline and run /undo-answer-cancel if needed.",
-  stageDone: (boundary, filesEnabled) =>
+  stageDone: (boundary, filesEnabled, toolRoute) =>
     `question redo: staged (boundary ${boundary}). The later work is hidden. ` +
     (filesEnabled
       ? "File rollback: ON (files the work after the boundary touched are returned to the boundary point; hand edits or other sessions' changes made after the question are lost). "
       : "File rollback: OFF (files are unchanged; enable it with tools/smoke.py --files or an undo-files.on file in the project root). ") +
-    `/undo-answer-apply re-presents the same question; /undo-answer-cancel clears (valid only before a new send).`,
+    (toolRoute ? TEXT.stageDoneTailTool : TEXT.stageDoneTailCommands),
+  // Stage-completion notice tail (two variants by registration path; toolRoute is true only when
+  // setup registered the tool).
+  stageDoneTailCommands:
+    `/undo-answer-apply re-presents the same question; /undo-answer-cancel clears (valid only before a new send). ` +
+    "Reversibility does not survive a new send from any surface. On the 2.6.x GUI series a send commits the stage before commands run, so clear and re-present from the TUI or tools/smoke.py there.",
+  stageDoneTailTool:
+    `/undo-answer-apply re-presents the same question; /undo-answer-cancel clears (valid only before a new send). ` +
+    "On surfaces where commands cannot be sent (the 2.6.x GUI series), call the question_undo_apply tool on the turn after a send committed the stage and re-run the question exactly as the returned instruction says. " +
+    "Reversibility does not survive a new send from any surface. On the 2.6.x GUI series, clear via the TUI or tools/smoke.py.",
   stageNoFiles: "File rollback is ON but there is nothing to restore (not a Git repository, or the snapshot capture failed). Files are unchanged.",
   foreignStage: "A staged revert exists at a different boundary (it does not match the recorded one). Aborting without replacing it. Run /undo-answer-cancel first.",
   recordGone: "No re-presentation record was found and the same boundary cannot be re-derived from history. Run /undo-answer again.",
@@ -142,6 +170,11 @@ const TEXT = {
   cancelled: "Cleared the staged revert and dropped the record. The timeline is restored.",
   cancelledFilesWarn: "Cleared the staged revert and dropped the record. File rollback was ON but no snapshot existed, so file changes made while staged are not returned (only the timeline is restored).",
   noStaged: "This session has no staged revert (the record was dropped too).",
+  unexpectedCommit: (boundary) =>
+    `No staged revert was found, but the recorded boundary ${boundary} has vanished from history. ` +
+    "The stage was already committed by a send (the 2.6.x GUI series commits the stage in the send path before commands run). " +
+    "Messages after the boundary were deleted and cannot be restored. The question can still be re-presented with /undo-answer-apply (the record was kept). " +
+    "If the session is stuck running, press Esc to interrupt or reopen the session (this tool never interrupts automatically).",
   clearFailed: (msg) => `Failed to clear the revert: ${msg}`,
   applyPromptFailed: (msg) =>
     `Failed to send the instruction: ${msg}. The stage is still in place. ` +
@@ -295,61 +328,8 @@ const readRecord = async (ctx, sessionID) => {
 const writeRecord = (ctx, sessionID, record) => ctx.storage.set(recordKey(sessionID), record);
 const dropRecord = (ctx, sessionID) => ctx.storage.remove(recordKey(sessionID));
 
-// Collect assistant messages holding a completed question tool part and return the latest one
-// chronologically. Never trust the list order: id lexicographic order breaks in fork sessions,
-// so compareMessages is used.
-function findLatestQuestion(messages) {
-  let best = null;
-  for (const m of messages || []) {
-    if (!m || m.type !== "assistant") continue;
-    const parts = (m.content || []).filter(
-      (p) => p && p.type === "tool" && p.name === "question" && p.state && p.state.status === "completed",
-    );
-    if (parts.length === 0) continue;
-    if (!best || compareMessages(m, best.message) > 0) {
-      best = { message: m, parts };
-    }
-  }
-  return best;
-}
-
-// Boundary per BOUNDARY_MODE ({ ok, message, rule } | { ok:false, reason }).
-function computeBoundary(messages, questionMessage) {
-  if (!KNOWN_BOUNDARY_MODES.includes(BOUNDARY_MODE)) {
-    return { ok: false, reason: `unknown BOUNDARY_MODE (${BOUNDARY_MODE})` };
-  }
-  if (BOUNDARY_MODE === "questionStep") {
-    return { ok: true, message: questionMessage, rule: "questionStep" };
-  }
-  return computeWorkBoundary(messages, questionMessage);
-}
-
-// Whether any pending (unanswered) question part exists. If it falls inside the staged range the
-// question disappears entirely and a later new send makes that permanent (deletion), so refuse.
-function hasPendingQuestion(messages) {
-  return (messages || []).some(
-    (m) =>
-      m && m.type === "assistant" &&
-      (m.content || []).some((p) => p && p.type === "tool" && p.name === "question" && (!p.state || p.state.status !== "completed")),
-  );
-}
-
-// The user message text right before the boundary (the text re-sent in questionStep mode).
-function lastUserTextBefore(messages, boundaryMessage) {
-  let best = null;
-  for (const m of messages || []) {
-    if (!m || m.type !== "user") continue;
-    if (!(compareMessages(m, boundaryMessage) < 0)) continue;
-    if (!best || compareMessages(m, best) > 0) best = m;
-  }
-  if (!best) return "";
-  if (typeof best.text === "string" && best.text.trim() !== "") return best.text.trim();
-  return (best.content || [])
-    .filter((p) => p && p.type === "text")
-    .map((p) => p.text || "")
-    .join("\n")
-    .trim();
-}
+// Stage-commit discrimination, question search, boundary computation, the pending check and the
+// previous-user-text helper moved to src/apply-decision.js (imported above; behavior verbatim).
 
 // The version string is externally supplied (SDK / API) and reaches the server log and the
 // 500 message. To keep newlines or ANSI from forging log lines, display it only when it is
@@ -394,8 +374,9 @@ async function say(ctx, sessionID, text) {
   await ctx.session.synthetic({ sessionID, text, description: "question-undo", resume: false }).catch(() => null);
 }
 
-// /undo-answer — compute boundary → stage → save record.
-async function undoAnswer(ctx, sessionID) {
+// /undo-answer — compute boundary → stage → save record. toolRoute is the setup tool-registration
+// result (picks the notice tail).
+async function undoAnswer(ctx, sessionID, toolRoute) {
   const filesEnabled = resolveFilesMode(false, existsSync(path.join(ctx.location.directory, FILES_MARKER)), FILES_MODE);
   gate(ctx, filesEnabled);
   checkSessionID(sessionID);
@@ -414,7 +395,7 @@ async function undoAnswer(ctx, sessionID) {
   if (!pre) throw new Error(TEXT.sessionGetFailed);
   if (pre.revert) throw new Error(TEXT.existingStage);
 
-  const boundary = computeBoundary(messages, found.message);
+  const boundary = computeBoundary(messages, found.message, BOUNDARY_MODE);
   if (!boundary.ok) {
     throw new Error(boundary.reason === "admin-only" ? TEXT.adminOnly : TEXT.noWork);
   }
@@ -488,11 +469,13 @@ async function undoAnswer(ctx, sessionID) {
   const tail = { succeeded: "completed", failed: "failed", interrupted: "interrupted" }[outcome] || "running or no end marker";
   const noFiles = filesEnabled && (!Array.isArray(after.revert.files) || after.revert.files.length === 0);
   const filesNote = noFiles ? ` ${TEXT.stageNoFiles}` : "";
-  await say(ctx, sessionID, `${TEXT.stageDone(boundary.message.id, filesEnabled)}${filesNote} rule ${boundary.rule} · tail run state: ${tail}`);
+  await say(ctx, sessionID, `${TEXT.stageDone(boundary.message.id, filesEnabled, toolRoute)}${filesNote} rule ${boundary.rule} · tail run state: ${tail}`);
 }
 
-// /undo-answer-apply — send the stored instruction (the send commits the stage).
-async function undoApply(ctx, sessionID) {
+// Collect the apply inputs (the read-only part shared by the command path and the tool path).
+// The pending check runs before touching the record (never touch the record while a question is
+// unanswered). The decision itself lives in src/apply-decision.js.
+async function gatherApply(ctx, sessionID) {
   gate(ctx);
   checkSessionID(sessionID);
 
@@ -508,56 +491,27 @@ async function undoApply(ctx, sessionID) {
   if (!s) throw new Error(TEXT.sessionGetFailed);
 
   const record = await readRecord(ctx, sessionID);
-  let body;
-  if (record && record.instruction) {
-    if (s.revert && s.revert.messageID === record.boundaryMessageID) {
-      // Stage intact and matching the record: safe to send.
-      body = record.instruction;
-    } else if (!s.revert) {
-      // Distinguish "stage committed" from "stage cleared" via history: a commit removes the
-      // boundary message and everything after from history, while a clear leaves the boundary
-      // message (measured on v2.3.2: the list also returns hidden items while staged). Without
-      // this discriminator, an apply after a CLI `--clear` would send an unintended re-prompt.
-      const boundaryStill = (messages || []).some((m) => m && m.id === record.boundaryMessageID);
-      if (boundaryStill) throw new Error(TEXT.clearedNotCommitted);
-      const still = (messages || []).some((m) => m && m.id === record.questionMessageID);
-      if (!still) throw new Error(TEXT.recordGone);
-      body = record.instruction;
-    } else {
-      throw new Error(TEXT.foreignStage);
-    }
-  } else {
-    // Record missing (server restart, CLI-staged, etc.). With no stage, do nothing (prevents an
-    // unintended re-prompt after cancel). Only with a stage, re-derive from history and proceed
-    // on an exact match (keeping the refuse-when-uncertain posture).
-    if (!s.revert) throw new Error(TEXT.noStagedApply);
-    const found = findLatestQuestion(messages);
-    if (!found) throw new Error(TEXT.noQuestion);
-    // Follow BOUNDARY_MODE (previously the work boundary was always recomputed, dead-ending
-    // questionStep mode when the record was missing). Build the instruction with the same branch
-    // as undoAnswer.
-    const b = computeBoundary(messages, found.message);
-    if (!b.ok) throw new Error(b.reason === "admin-only" ? TEXT.adminOnly : TEXT.noWork);
-    if (s.revert.messageID !== b.message.id) throw new Error(TEXT.foreignStage);
-    if (BOUNDARY_MODE === "questionStep") {
-      body = lastUserTextBefore(messages, b.message);
-      if (!body) throw new Error(TEXT.emptyReprompt);
-    } else {
-      try {
-        body = buildInstruction(extractPayload(found.parts));
-      } catch (e) {
-        if (e instanceof PayloadTooLarge) throw new Error(TEXT.payloadTooLarge(e.message));
-        throw e;
-      }
-    }
-  }
+  return { messages, revert: s.revert || null, record };
+}
 
-  // The cap is measured in code points (same unit as the kernel; String.length counts UTF-16 code
-  // units and would mis-refuse instructions containing emoji).
-  if (!body || Array.from(body).length > MAX_INSTRUCTION_CHARS) throw new Error(TEXT.recordGone);
+// The single mapping from decideApply refusal reasons (TEXT keys) to wording. Only
+// payloadTooLarge takes the kernel detail text. If reason and TEXT drift apart, never silently
+// build an empty message.
+function refusalText(reason, detail) {
+  const t = TEXT[reason];
+  if (typeof t === "function") return t(detail);
+  if (typeof t === "string") return t;
+  throw new Error(`unknown apply refusal reason: ${reason}`);
+}
+
+// /undo-answer-apply — send the stored instruction (the send commits the stage).
+async function undoApply(ctx, sessionID) {
+  const { messages, revert, record } = await gatherApply(ctx, sessionID);
+  const d = decideApply({ messages, revert, record, boundaryMode: BOUNDARY_MODE });
+  if (d.kind === "refuse") throw new Error(refusalText(d.reason, d.detail));
 
   try {
-    await ctx.session.prompt({ sessionID, text: body });
+    await ctx.session.prompt({ sessionID, text: d.body });
   } catch (e) {
     throw new Error(TEXT.applyPromptFailed(e && e.message ? e.message : String(e)));
   }
@@ -576,7 +530,7 @@ async function undoCancel(ctx, sessionID) {
   // Read the staged files before clearing (no extra API call). If files is enabled but
   // revert.files is empty, the snapshot capture failed or the project is not a Git repository,
   // so file changes made while staged will not be returned.
-  const record = hadStage ? await readRecord(ctx, sessionID).catch(() => null) : null;
+  const record = await readRecord(ctx, sessionID).catch(() => null);
   const stagedFiles = s.revert && Array.isArray(s.revert.files) ? s.revert.files : null;
   const filesStaged = (record && record.files === true) || Boolean(stagedFiles && stagedFiles.length > 0);
   const captureFailed = filesStaged && (!stagedFiles || stagedFiles.length === 0);
@@ -589,8 +543,32 @@ async function undoCancel(ctx, sessionID) {
     const after = await ctx.session.get({ sessionID }).catch(() => null);
     if (after && after.revert) throw new Error(TEXT.clearFailed("revert still present after clear"));
   }
-  await dropRecord(ctx, sessionID);
-  const message = !hadStage ? TEXT.noStaged : captureFailed ? TEXT.cancelledFilesWarn : TEXT.cancelled;
+  let message;
+  let keepRecord = false;
+  if (hadStage) {
+    message = captureFailed ? TEXT.cancelledFilesWarn : TEXT.cancelled;
+  } else {
+    // The 2.6.x GUI series commits the staged revert in the send path before running the command
+    // (measured on 2.6.7 across the three surfaces). Detect the "meant to clear" accident at the
+    // cancel entry. Read-only: with no record, an unreadable list, or the boundary still present,
+    // fall back to the old wording (no false alarms; the foreign-stage posture is unchanged).
+    message = TEXT.noStaged;
+    if (record && record.boundaryMessageID) {
+      let committed = false;
+      try {
+        committed = stageWasCommitted(await listMessages(ctx.location.directory, sessionID), record);
+      } catch (e) {
+        committed = false;
+      }
+      if (committed) {
+        message = TEXT.unexpectedCommit(record.boundaryMessageID);
+        // Keep the record so apply stays usable (undoApply's committed branch can re-send the
+        // instruction). Dropping it would break the wording's own promise that apply still works.
+        keepRecord = true;
+      }
+    }
+  }
+  if (!keepRecord) await dropRecord(ctx, sessionID);
   await say(ctx, sessionID, message);
 }
 
@@ -607,7 +585,7 @@ export default Plugin.define({
         name: "undo-answer",
         description: TEXT.description,
         execute: async ({ sessionID }) => {
-          await undoAnswer(ctx, sessionID);
+          await undoAnswer(ctx, sessionID, toolRoute);
         },
       });
       editor.add({
@@ -625,5 +603,63 @@ export default Plugin.define({
         },
       });
     });
+
+    // Tool path (v0.8.0, question_undo_apply) registration condition. On the 2.6.x GUI series a
+    // send commits the stage before command delivery, so the command path cannot reach apply (see
+    // README). A tool running inside the model turn can re-present after the commit, so advertise
+    // it. On the verified set (VERIFIED_VERSIONS in src/undo-kernel.js) do not register: the
+    // measured behavior stays byte-identical. cancel cannot causally become a tool, so there is
+    // no cancel tool.
+    let toolRoute = false;
+    if (ctx.tool && typeof ctx.tool.transform === "function") {
+      try {
+        const verdict = gateVerdict(ctx.app && ctx.app.version, VERIFIED_VERSIONS);
+        if (verdict === "newer" || verdict === "unverified" || verdict === "unknown") toolRoute = true;
+      } catch {
+        // Failing to read the version is fail-closed: no tool (the three commands stay registered).
+      }
+    }
+    if (toolRoute) {
+      // A registration failure returns the notice tail to the commands variant (never advertise
+      // a tool that does not exist). `transform` returns the Registration promise, so try/catch
+      // alone cannot catch async failures: handle both the sync throw and the promise reject, and
+      // stay safe if an older shape returns a non-promise.
+      const disableToolRoute = (why) => {
+        console.error(`question-undo: tool registration failed (the three commands remain registered): ${why}`);
+        toolRoute = false;
+      };
+      try {
+        const registration = ctx.tool.transform((editor) => {
+          editor.add({
+            name: "question_undo_apply",
+            description: TEXT.toolApplyDescription,
+            // input comes from the model and is treated as hostile: accept nothing, and take the
+            // sessionID only from ToolContext (server-issued). Accepting a sessionID in input
+            // would open a path to read another session's record.
+            input: { type: "object", properties: {} },
+            output: { type: "string" },
+            execute: async (_input, tctx) => {
+              const { messages, revert, record } = await gatherApply(ctx, tctx.sessionID);
+              const d = decideApply({ messages, revert, record, boundaryMode: BOUNDARY_MODE });
+              // Refusals throw as-is (the message uses the same TEXT wording as the command path).
+              // The Tool.Error import path is unverified on 2.6.7, so plain Error keeps the plugin
+              // itself loadable (measured).
+              if (d.kind === "refuse") throw new Error(refusalText(d.reason, d.detail));
+              // Do not call ctx.session.prompt (the tool runs inside the model turn; a nested send
+              // would break the two-stage confirmation). Drop the record after returning the body:
+              // if the model forgets to re-run, the same instruction can be re-obtained from the
+              // history recompute (the record-missing path) until the stage is committed or cleared.
+              await dropRecord(ctx, tctx.sessionID);
+              return { output: d.body };
+            },
+          });
+        });
+        if (registration && typeof registration.catch === "function") {
+          registration.catch((e) => disableToolRoute(e && e.message ? e.message : String(e)));
+        }
+      } catch (e) {
+        disableToolRoute(e && e.message ? e.message : String(e));
+      }
+    }
   },
 });
